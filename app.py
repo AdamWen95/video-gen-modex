@@ -1,4 +1,4 @@
-"""Local Gradio client for the Modex Seedance video API."""
+"""Local Gradio client for Modex image and Seedance video generation."""
 
 from __future__ import annotations
 
@@ -17,6 +17,12 @@ import requests
 from dotenv import load_dotenv
 
 from video_download import DownloadCache, DownloadError
+from ui_theme import STUDIO_CSS, STUDIO_HEADER, VIDEO_EMPTY_HTML, studio_theme
+from image_hosting import ImageHostingConfig, ImageHostingError, ImgBBImageHost
+from image_generation import (
+    DEFAULT_IMAGE_MODEL, IMAGE_SIZES, IMAGE_FORMATS,
+    ImageGenerationError, build_image_payload, generate_images,
+)
 
 
 APP_DIR = Path(__file__).resolve().parent
@@ -25,7 +31,7 @@ POLL_TIMEOUT_SECONDS = 15 * 60
 RECOVERY_INTERVAL_SECONDS = 30
 RECOVERY_TIMEOUT_SECONDS = 2 * 60 * 60
 REQUEST_TIMEOUT = (10, 60)  # Connect timeout, read timeout.
-UPLOAD_NOTICE = "当前接口示例需要公网 URL；如果不能直接传文件，请先保留 image_url 方式"
+UPLOAD_NOTICE = "自动上传未启用；请配置 ImgBB 图床，或填写公网 image_url"
 SUCCESS_STATUSES = {"completed", "complete", "succeeded", "success", "done", "finished"}
 FAILURE_STATUSES = {"failed", "failure", "error", "cancelled", "canceled", "rejected", "expired"}
 VIDEO_CACHE = DownloadCache(APP_DIR / "output" / "videos")
@@ -42,6 +48,7 @@ class Settings:
     base_url: str
     api_key: str
     default_model: str
+    default_image_model: str = DEFAULT_IMAGE_MODEL
 
 
 def load_settings() -> Settings:
@@ -51,6 +58,7 @@ def load_settings() -> Settings:
         base_url=os.getenv("MODEX_BASE_URL", "").strip().rstrip("/"),
         api_key=os.getenv("MODEX_API_KEY", "").strip(),
         default_model=os.getenv("DEFAULT_MODEL", "").strip(),
+        default_image_model=os.getenv("DEFAULT_IMAGE_MODEL", DEFAULT_IMAGE_MODEL).strip() or DEFAULT_IMAGE_MODEL,
     )
 
 
@@ -97,15 +105,14 @@ def integer_value(value: Any, name: str, positive: bool = False) -> int:
 
 
 def prepare_uploaded_image(image_path: str) -> str:
-    """Extension point: return a Modex-supported image value after integration.
-
-    A local path is not reachable by Modex. No upload endpoint or base64 format
-    was supplied, so do not invent one or send a local path in JSON.
-    """
-    raise ValueError(
-        f"{UPLOAD_NOTICE}。当前版本仅本地预览上传图片；请把图片放到可公开访问的地址，"
-        "再填写 image_url。确认 Modex 的文件协议后，可在 prepare_uploaded_image() 中接入。"
-    )
+    """Upload using a separate image-host credential, returning a public URL."""
+    config = ImageHostingConfig.from_env()
+    if config.provider == "none":
+        raise ValueError(f"{UPLOAD_NOTICE}。在 .env 中设置 IMAGE_HOST_PROVIDER=imgbb 和 IMGBB_API_KEY 后重启。")
+    try:
+        return ImgBBImageHost(config).upload_image(image_path)
+    except ImageHostingError as exc:
+        raise ValueError(f"图片上传失败：{exc}。尚未提交视频生成任务。") from None
 
 
 def build_payload(
@@ -147,6 +154,13 @@ def build_payload(
             raise ValueError("generate_audio 和 watermark 必须是布尔值。")
         payload.update(resolution=resolution, ratio=ratio, generate_audio=generate_audio, watermark=watermark)
 
+    # Validate every video reference before any third-party upload occurs.
+    videos = []
+    if mode == "reference2video":
+        videos = [line.strip() for line in (reference_video_urls or "").splitlines() if line.strip()]
+        if not 1 <= len(videos) <= 3:
+            raise ValueError("参考视频需要 1–3 个公网视频 URL，每行一个。")
+        videos = [validate_url(url, f"参考视频 {index} URL") for index, url in enumerate(videos, 1)]
     content = []
     if mode in {"image2video", "reference2video"}:
         image_url = (image_url or "").strip()
@@ -167,15 +181,11 @@ def build_payload(
                     "role": "reference_image" if mode == "reference2video" else "first_frame",
                     "image_url": {"url": image_value},
                 })
-    if mode == "reference2video":
-        videos = [line.strip() for line in (reference_video_urls or "").splitlines() if line.strip()]
-        if not 1 <= len(videos) <= 3:
-            raise ValueError("参考视频需要 1–3 个公网视频 URL，每行一个。")
-        for index, video_url in enumerate(videos, 1):
-            content.append({
-                "type": "video_url", "role": "reference_video",
-                "video_url": {"url": validate_url(video_url, f"参考视频 {index} URL")},
-            })
+    for video_url in videos:
+        content.append({
+            "type": "video_url", "role": "reference_video",
+            "video_url": {"url": video_url},
+        })
     if content:
         payload["content"] = content
     return payload
@@ -370,11 +380,17 @@ def generate_video(
     task_id: str | None = None
     submitting = False
     try:
+        validate_settings(settings)
+        if mode in {"image2video", "reference2video"} and not (image_url or "").strip() and image_upload:
+            yield "正在校验参数并上传图片到已配置的图床…", None, history.copy(), ""
         payload = build_payload(
             model, mode, prompt, image_url, image_upload, width, height, duration, seed,
             api_format, reference_video_urls, resolution, ratio, generate_audio, watermark,
         )
-        validate_settings(settings)
+        if mode in {"image2video", "reference2video"} and not (image_url or "").strip() and image_upload:
+            uploaded_url = (payload.get("image") if api_format == API_FORMAT_LEGACY
+                            else payload["content"][0]["image_url"]["url"])
+            history.append({"stage": "image_upload", "response": {"image_url": uploaded_url}})
         yield "正在提交任务…", None, history.copy(), ""
         with requests.Session() as session:
             submitting = True
@@ -468,11 +484,10 @@ def query_existing_task(task_id: str, api_format: str = API_FORMAT_SEEDANCE) -> 
 def video_html(video_url: str | None) -> str:
     """Let the browser play the URL, so CDN errors cannot hide the API result."""
     if not video_url:
-        return '<div style="padding:3rem;text-align:center;color:#777">生成的视频将在这里显示</div>'
+        return VIDEO_EMPTY_HTML
     source = html.escape(validate_url(video_url, "视频 URL"), quote=True)
     return (
-        f'<video controls controlslist="nodownload" playsinline preload="none" src="{source}" '
-        'style="width:100%;max-height:480px;border-radius:8px;background:#111">'
+        f'<video class="video-player" controls controlslist="nodownload" playsinline preload="none" src="{source}">'
         '浏览器无法播放此视频，请复制下方视频 URL 打开。</video>'
     )
 
@@ -554,6 +569,14 @@ def _recovery_update(state: dict, message: str) -> tuple:
             gr.Button(interactive=True), gr.Button(interactive=True))
 
 
+def bounded_history(history: list[dict]) -> list[dict]:
+    """Keep upload/submission evidence alongside recent query records."""
+    if len(history) <= 240:
+        return history
+    keep = 2 if history[0].get("stage") == "image_upload" else 1
+    return history[:keep] + history[-(240 - keep):]
+
+
 def recover_task_for_ui(state: dict | None, force: bool = False) -> tuple:
     """One GET per tick, using the saved task's format, never the current form."""
     if not state or not state.get("task_id") or (not force and not state.get("active")):
@@ -575,7 +598,7 @@ def recover_task_for_ui(state: dict | None, force: bool = False) -> tuple:
                 settings.base_url, task_id, state["api_format"]), settings)
         history.append({"stage": "recovery", "response": redact(response, settings.api_key)})
         # Retain submission evidence and a bounded tail of subsequent checks.
-        state["history"] = history[:1] + history[-239:] if len(history) > 240 else history
+        state["history"] = bounded_history(history)
         status = extract_status(response)
         prefix = f"task_id: {task_id}\n状态: {status}"
         if status in FAILURE_STATUSES:
@@ -597,7 +620,7 @@ def recover_task_for_ui(state: dict | None, force: bool = False) -> tuple:
         retryable = isinstance(exc, APIError) and exc.retryable
         history.append({"stage": "recovery_error", "response": getattr(exc, "response", None),
                         "message": redact(str(exc), settings.api_key)})
-        state["history"] = history[:1] + history[-239:] if len(history) > 240 else history
+        state["history"] = bounded_history(history)
         state["active"] = retryable
         action = (f"将在 {RECOVERY_INTERVAL_SECONDS} 秒后继续查询。" if retryable else
                   "自动查询已暂停，请检查配置后点击“立即查询当前任务”。")
@@ -647,81 +670,214 @@ def prepare_video_download(video_url: str) -> Iterator[tuple[str, Any]]:
         yield f"下载准备失败：{exc} 可点击“重试下载”，或复制视频 URL 直接下载。", gr.DownloadButton(value=None, interactive=False)
 
 
+def generate_images_for_ui(
+    model: str, prompt: str, n: Any, size: str, quality: str, output_format: str,
+) -> Iterator[tuple]:
+    """Generate once, then display locally saved images and recoverable URLs."""
+    settings = load_settings()
+    empty_selection = gr.Dropdown(choices=[], value=None, interactive=False)
+    try:
+        validate_settings(settings)
+        payload = build_image_payload(model, prompt, n, size, quality, output_format)
+        yield ("正在生成图片，请稍候…", [], [], "", {}, [], empty_selection,
+               gr.Button(interactive=False))
+        result = generate_images(settings.base_url, settings.api_key, payload, APP_DIR / "output" / "images")
+        choices = [(f"第 {index + 1} 张", str(index)) for index, item in enumerate(result.items)
+                   if item.get("path") or item.get("url")]
+        message = f"已保存 {len(result.paths)} 张图片。可下载，或选择一张用于图生视频。"
+        if result.errors:
+            message += "\n部分结果未能保存：\n" + "\n".join(result.errors)
+            message += "\n有原始 URL 时可复制打开；不要为下载失败重复生成。"
+        yield (message, result.paths, result.paths, "\n".join(result.urls), result.summary,
+               result.items, gr.Dropdown(choices=choices, value=choices[0][1] if choices else None,
+                                        interactive=bool(choices)), gr.Button(interactive=bool(choices)))
+    except (ValueError, ImageGenerationError) as exc:
+        yield (f"图片生成失败：{redact(str(exc), settings.api_key)}", [], [], "", {}, [],
+               empty_selection, gr.Button(interactive=False))
+
+
+def use_generated_image(selection: str | None, items: list[dict] | None) -> tuple:
+    """Fill the video form only; never create a video on an image selection."""
+    try:
+        index = integer_value(selection, "图片序号")
+        if not items or not 0 <= index < len(items):
+            raise ValueError
+        item = items[index]
+        url, path = item.get("url") or "", item.get("path")
+        if not url and not path:
+            raise ValueError
+    except (ValueError, TypeError):
+        raise gr.Error("请先生成图片，再选择可用的图片。") from None
+    return (
+        "image2video", url, path, gr.Group(visible=True), gr.Group(visible=False),
+        gr.Tabs(selected="video"),
+        f"已选择第 {index + 1} 张图片作为首帧。请填写动作提示词，再点击“生成视频”。",
+    )
+
+
+def image_hosting_notice() -> str:
+    provider = os.getenv("IMAGE_HOST_PROVIDER", "none").strip().lower()
+    enabled = provider == "imgbb" and bool(os.getenv("IMGBB_API_KEY", "").strip())
+    status = "已启用 ImgBB 自动上传" if enabled else "未启用自动上传或缺少图床密钥"
+    return (
+        f"**图床状态：{status}。**\n\n"
+        "填写 image_url 时优先使用该地址；否则提交视频时会将本地图片上传到 ImgBB，再传入图片 URL。"
+        "启用后，所选素材会发送到第三方图床并获得公开访问链接。\n\n"
+        "配置方法：在 `.env` 设置 `IMAGE_HOST_PROVIDER=imgbb` 和 `IMGBB_API_KEY` 后重启。"
+        "默认 `none` 为关闭；图床密钥与 Modex 密钥分开配置。"
+    )
+
+
 def build_app() -> gr.Blocks:
     settings = load_settings()
-    with gr.Blocks(title="Modex · Seedance 视频生成", analytics_enabled=False) as demo:
+    with gr.Blocks(title="Modex Studio · AI 创作工作台", analytics_enabled=False, fill_width=True) as demo:
         download_url = gr.State("")
         current_task = gr.State({})
         recovery_timer = gr.Timer(RECOVERY_INTERVAL_SECONDS, active=False)
-        gr.Markdown("# Modex · Seedance 视频生成\n输入画面描述，或结合图片与参考视频，生成一段新视频。")
-        with gr.Row():
-            with gr.Column(scale=1):
-                model = gr.Textbox(label="model", value=settings.default_model, placeholder="填写账号可用的 Seedance 模型名称")
-                api_format = gr.Dropdown(
-                    [("Seedance 2.0（当前文档）", API_FORMAT_SEEDANCE), ("旧版 Modex（兼容原有任务）", API_FORMAT_LEGACY)],
-                    value=API_FORMAT_SEEDANCE, label="接口格式（生成与查询共用）",
-                )
-                mode = gr.Dropdown(
-                    [("文生视频", "text2video"), ("图生视频（首帧）", "image2video"), ("参考视频生成（文字 / 图片 + 视频）", "reference2video")],
-                    value="text2video", label="生成方式",
-                )
-                prompt = gr.Textbox(label="prompt", lines=5, placeholder="描述主体、动作、场景、光线和镜头运动…")
-                with gr.Group(visible=False) as reference_fields:
-                    reference_video_urls = gr.Textbox(
-                        label="参考视频 URL（必填，每行一个，最多 3 个）", lines=3,
-                        placeholder="https://example.com/reference.mp4",
-                    )
-                    gr.Markdown(
-                        "填写可公开访问的视频直链；不支持本地路径或视频分享页面。"
-                        "可只提供文字和视频，也可在下方添加图片参考。\n\n"
-                        "提示词示例：参考视频1的运镜和动作节奏，保持图片1中的主体外观，生成海边奔跑的镜头。"
-                        "图片作为主体/风格参考，不保证与首帧完全一致。"
-                    )
-                with gr.Group(visible=False) as image_fields:
-                    image_url = gr.Textbox(label="image_url（优先使用）", placeholder="https://example.com/image.jpg")
-                    gr.Markdown(f"**上传提示：** {UPLOAD_NOTICE}。当前上传仅供本地预览，请填写公网 URL 后提交。")
-                    image_upload = gr.Image(label="image_upload（本地预览）", type="filepath", sources=["upload"])
-                with gr.Group() as seedance_fields:
-                    with gr.Row():
-                        resolution = gr.Dropdown(RESOLUTIONS, value="720p", label="清晰度 resolution")
-                        ratio = gr.Dropdown(RATIOS, value="16:9", label="画面比例 ratio")
-                    with gr.Row():
-                        generate_audio = gr.Checkbox(value=True, label="生成音频")
-                        watermark = gr.Checkbox(value=False, label="添加水印")
-                with gr.Group(visible=False) as legacy_fields:
-                    with gr.Row():
-                        width = gr.Number(label="width", value=1280, precision=0, minimum=1)
-                        height = gr.Number(label="height", value=720, precision=0, minimum=1)
-                with gr.Row():
-                    duration = gr.Number(label="duration（秒）", value=5, precision=0, minimum=1)
-                    seed = gr.Number(label="seed", value=0, precision=0)
-                gr.Markdown("参考视频需使用支持多模态输入的 Seedance 2.0 模型；清晰度、时长及素材限制以所选模型为准。")
-                submit = gr.Button("submit · 生成视频", variant="primary")
-                with gr.Accordion("查询已有任务", open=True):
-                    gr.Markdown("查询以前创建的任务时，请在上方选择创建任务时使用的接口格式。")
-                    existing_task_id = gr.Textbox(label="已有 task_id", placeholder="粘贴任务 ID，取回已有视频")
-                    query = gr.Button("查询已有任务（不创建新任务）")
-            with gr.Column(scale=1):
-                status = gr.Textbox(label="任务状态", value="就绪 · 填写参数后提交", lines=5, interactive=False)
-                with gr.Row():
-                    resume_query = gr.Button("立即查询当前任务", interactive=False)
-                    pause_query = gr.Button("暂停自动查询", size="sm", interactive=False)
-                gr.Markdown("等待超过 15 分钟或查询暂时超时后，每 30 秒继续检查，最多 2 小时。"
-                            "请保持页面打开；成功后会自动显示视频、URL 和下载入口。")
-                gr.Markdown("### 视频结果")
-                video = gr.HTML(value=video_html(None))
-                with gr.Row():
-                    download = gr.DownloadButton("下载视频（本地缓存）", interactive=False, variant="primary")
-                    retry_download = gr.Button("重试下载", size="sm")
-                download_status = gr.Textbox(label="下载进度", value=DOWNLOAD_NOTICE, interactive=False)
-                result_url = gr.Textbox(label="视频 URL（播放器无法播放时可复制打开）", interactive=False)
-                with gr.Accordion("接口响应（提交及轮询记录）", open=True):
-                    raw_response = gr.JSON(label="响应 JSON", value=[])
+        gr.HTML(STUDIO_HEADER)
+        with gr.Tabs(selected="video", elem_id="creation-tabs") as generation_tabs:
+            with gr.Tab("视频生成", id="video"):
+                with gr.Row(elem_classes=["workspace-row"]):
+                    with gr.Column(scale=5, min_width=320, elem_classes=["studio-card", "composer-card"]):
+                        gr.HTML('<div class="section-heading"><span class="eyebrow">01 / CREATE</span>'
+                                '<h2>描述你的画面</h2><p>把想象写下来，让镜头开始流动。</p></div>')
+                        mode = gr.Radio(
+                            [("文字生成", "text2video"), ("图片驱动", "image2video"), ("视频参考", "reference2video")],
+                            value="text2video", label="创作方式", elem_id="video-mode",
+                        )
+                        prompt = gr.Textbox(
+                            label="画面描述", lines=5, elem_classes=["prompt-field"],
+                            placeholder="例如：清晨的海边，一只海鸥掠过浪尖。柔和的金色光线洒在水面，镜头缓慢向前推进…",
+                        )
+                        gr.Markdown("写下主体、动作与场景，再加一点光线和镜头语言。", elem_classes=["field-hint"])
+                        with gr.Group(visible=False, elem_classes=["field-group"]) as reference_fields:
+                            reference_video_urls = gr.Textbox(
+                                label="参考视频链接", lines=3,
+                                info="每行一个公网视频直链，支持 1–3 个。",
+                                placeholder="https://example.com/reference.mp4",
+                            )
+                            gr.Markdown(
+                                "在描述中说明想参考的动作、节奏或运镜。可添加图片保持主体或风格；"
+                                "图片参考不保证与首帧一致。视频分享页面与本地路径不可用。",
+                                elem_classes=["field-hint"],
+                            )
+                        with gr.Group(visible=False, elem_classes=["field-group"]) as image_fields:
+                            image_url = gr.Textbox(label="首帧图片链接（优先使用）", placeholder="https://example.com/image.jpg")
+                            image_upload = gr.Image(label="上传本地图片", type="filepath", sources=["upload"], height=200)
+                            gr.Markdown("本地图片在提交时上传至已配置的图床；填写链接时优先使用链接。",
+                                        elem_classes=["field-hint"])
+                            with gr.Accordion("图床配置与素材说明", open=False, elem_classes=["studio-accordion"]):
+                                gr.Markdown(image_hosting_notice())
+                        gr.HTML('<div class="form-divider"><span>画面设置</span></div>')
+                        with gr.Group(elem_classes=["field-group"]) as seedance_fields:
+                            with gr.Row(elem_classes=["compact-row"]):
+                                resolution = gr.Dropdown(RESOLUTIONS, value="720p", label="清晰度", min_width=100)
+                                ratio = gr.Dropdown(RATIOS, value="16:9", label="画面比例", min_width=100)
+                            with gr.Row(elem_classes=["compact-row"]):
+                                generate_audio = gr.Checkbox(value=True, label="生成音频")
+                                watermark = gr.Checkbox(value=False, label="添加水印")
+                        with gr.Group(visible=False, elem_classes=["field-group"]) as legacy_fields:
+                            with gr.Row(elem_classes=["compact-row"]):
+                                width = gr.Number(label="画面宽度", value=1280, precision=0, minimum=1, min_width=100)
+                                height = gr.Number(label="画面高度", value=720, precision=0, minimum=1, min_width=100)
+                        with gr.Row(elem_classes=["compact-row"]):
+                            duration = gr.Number(label="视频时长 / 秒", value=5, precision=0, minimum=1, min_width=100)
+                            seed = gr.Number(label="随机种子", value=0, precision=0, min_width=100)
+                        with gr.Accordion("模型与接口设置", open=False, elem_classes=["studio-accordion"]):
+                            model = gr.Textbox(label="视频模型", value=settings.default_model, placeholder="填写账号可用的 Seedance 模型名称")
+                            api_format = gr.Dropdown(
+                                [("Seedance 2.0（当前文档）", API_FORMAT_SEEDANCE), ("旧版 Modex（兼容原有任务）", API_FORMAT_LEGACY)],
+                                value=API_FORMAT_SEEDANCE, label="接口格式（生成与查询共用）",
+                            )
+                            gr.Markdown("视频参考需使用支持多模态输入的 Seedance 2.0 模型。清晰度、时长及素材限制以所选模型为准。",
+                                        elem_classes=["field-hint"])
+                        submit = gr.Button("开始生成视频", variant="primary", elem_classes=["create-button"])
+                        with gr.Accordion("找回已有任务", open=False, elem_classes=["studio-accordion"]):
+                            gr.Markdown("粘贴任务 ID 即可取回结果。请在“模型与接口设置”中选择创建任务时的接口格式。",
+                                        elem_classes=["field-hint"])
+                            existing_task_id = gr.Textbox(label="任务 ID", placeholder="粘贴 task_id")
+                            query = gr.Button("查询已有任务")
+                    with gr.Column(scale=6, min_width=320, elem_classes=["studio-card", "preview-card"]):
+                        gr.HTML('<div class="section-heading"><span class="eyebrow">02 / PREVIEW</span>'
+                                '<h2>作品预览</h2><p>从灵感到成片，在这里看见结果。</p></div>')
+                        video = gr.HTML(value=video_html(None), elem_id="video-stage")
+                        status = gr.Textbox(label="任务状态", value="准备就绪 · 写下创意，开始生成", lines=2,
+                                            max_lines=5, interactive=False, elem_classes=["status-field"])
+                        with gr.Row(elem_classes=["compact-row"]):
+                            resume_query = gr.Button("立即查询当前任务", size="sm", interactive=False)
+                            pause_query = gr.Button("暂停自动查询", size="sm", interactive=False)
+                        with gr.Row(elem_classes=["compact-row"]):
+                            download = gr.DownloadButton("下载视频", interactive=False, variant="secondary", scale=3)
+                            retry_download = gr.Button("重试下载", size="sm", scale=1)
+                        download_status = gr.Textbox(label="下载进度", value=DOWNLOAD_NOTICE, lines=2,
+                                                     interactive=False, elem_classes=["status-field"])
+                        with gr.Accordion("视频链接与任务详情", open=False, elem_classes=["studio-accordion"]):
+                            result_url = gr.Textbox(label="视频原始链接", interactive=False, buttons=["copy"])
+                            gr.Markdown("请保持页面打开。快速查询超过 15 分钟或暂时超时后，每 30 秒继续检查，最多 2 小时；"
+                                        "成功后自动显示视频与下载入口。暂停查询不会取消服务端任务。",
+                                        elem_classes=["field-hint"])
+                            raw_response = gr.JSON(label="响应 JSON", value=[])
+            with gr.Tab("图片生成", id="image"):
+                generated_items = gr.State([])
+                with gr.Row(elem_classes=["workspace-row"]):
+                    with gr.Column(scale=5, min_width=320, elem_classes=["studio-card", "composer-card"]):
+                        gr.HTML('<div class="section-heading"><span class="eyebrow">01 / CREATE</span>'
+                                '<h2>定格一个想象</h2><p>描述光线、构图与风格，创作你的下一张画面。</p></div>')
+                        image_prompt = gr.Textbox(label="画面描述", lines=6, elem_classes=["prompt-field"],
+                                                  placeholder="例如：一座漂浮在云端的玻璃温室，植物从窗边垂落。午后暖光，柔和的胶片质感，广角构图…")
+                        gr.Markdown("具体的主体与风格，能让画面更接近你的想象。", elem_classes=["field-hint"])
+                        gr.HTML('<div class="form-divider"><span>画面设置</span></div>')
+                        with gr.Row(elem_classes=["compact-row"]):
+                            image_size = gr.Dropdown(IMAGE_SIZES, value="1024x1024", label="图片尺寸", min_width=100)
+                            image_quality = gr.Dropdown(
+                                [("自动", "auto"), ("高品质", "high"), ("标准", "medium"), ("基础", "low")],
+                                value="auto", label="图片质量", min_width=100,
+                            )
+                        with gr.Row(elem_classes=["compact-row"]):
+                            image_count = gr.Number(label="生成数量", value=1, minimum=1, maximum=10, precision=0, min_width=100)
+                            image_format = gr.Dropdown(IMAGE_FORMATS, value="png", label="文件格式", min_width=100)
+                        with gr.Accordion("模型设置", open=False, elem_classes=["studio-accordion"]):
+                            image_model = gr.Textbox(label="图片模型", value=settings.default_image_model)
+                            gr.Markdown("图片与视频共用 Modex 连接配置。尺寸、质量和数量的支持情况以所选模型为准。",
+                                        elem_classes=["field-hint"])
+                        image_submit = gr.Button("开始生成图片", variant="primary", elem_classes=["create-button"])
+                        gr.HTML('<div class="workflow-note"><span>从静帧，到动态</span>'
+                                '<p>生成后，可将喜欢的图片用作视频首帧，继续演绎你的故事。</p></div>')
+                    with gr.Column(scale=6, min_width=320, elem_classes=["studio-card", "preview-card"]):
+                        gr.HTML('<div class="section-heading"><span class="eyebrow">02 / GALLERY</span>'
+                                '<h2>画面预览</h2><p>留住每一次灵感，也让故事继续。</p></div>')
+                        image_gallery = gr.Gallery(label="生成的图片", columns=2, object_fit="contain", type="filepath",
+                                                   height=360, elem_id="image-gallery")
+                        image_status = gr.Textbox(label="图片生成状态", value="准备就绪 · 描述画面，开始创作", lines=2,
+                                                  max_lines=5, interactive=False, elem_classes=["status-field"])
+                        image_files = gr.File(label="下载图片（本地文件）", file_count="multiple", interactive=False)
+                        with gr.Row(elem_classes=["compact-row"]):
+                            generated_selection = gr.Dropdown(choices=[], label="选择一张图片", interactive=False, min_width=140, scale=2)
+                            use_image = gr.Button("用于视频首帧 →", interactive=False, scale=1)
+                        gr.Markdown("选好图片，转到视频页补充动作描述，再开始生成。仅本地图片需启用图床。",
+                                    elem_classes=["field-hint"])
+                        with gr.Accordion("图片链接与响应详情", open=False, elem_classes=["studio-accordion"]):
+                            generated_urls = gr.Textbox(label="图片原始链接", lines=3, interactive=False, buttons=["copy"])
+                            image_response = gr.JSON(label="图片响应（Base64 内容省略）", value={})
+        gr.HTML('<div class="studio-footer"><span>MODEX STUDIO</span>'
+                '<span>文字成画 · 灵感成片</span></div>')
+        image_submit.click(
+            fn=generate_images_for_ui,
+            inputs=[image_model, image_prompt, image_count, image_size, image_quality, image_format],
+            outputs=[image_status, image_gallery, image_files, generated_urls, image_response,
+                     generated_items, generated_selection, use_image],
+            concurrency_limit=1, concurrency_id="modex_images", trigger_mode="once", api_name=False,
+        )
+        use_image.click(
+            fn=use_generated_image, inputs=[generated_selection, generated_items],
+            outputs=[mode, image_url, image_upload, image_fields, reference_fields, generation_tabs, status],
+            queue=False, api_name=False,
+        )
         mode.change(
             lambda value: (
                 gr.Group(visible=value in {"image2video", "reference2video"}),
                 gr.Group(visible=value == "reference2video"),
-                gr.Textbox(label="image_url（可选图片参考，优先使用 URL）" if value == "reference2video" else "image_url（优先使用）"),
+                gr.Textbox(label="参考图片链接（可选，优先使用）" if value == "reference2video" else "首帧图片链接（优先使用）"),
             ),
             inputs=mode, outputs=[image_fields, reference_fields, image_url], queue=False,
         )
@@ -783,4 +939,7 @@ def build_app() -> gr.Blocks:
 
 
 if __name__ == "__main__":
-    build_app().queue(max_size=8).launch(server_name="127.0.0.1", server_port=7860, share=False)
+    build_app().queue(max_size=8).launch(
+        server_name="127.0.0.1", server_port=7860, share=False,
+        theme=studio_theme(), css=STUDIO_CSS, footer_links=[],
+    )
