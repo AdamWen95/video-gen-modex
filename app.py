@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from video_download import DownloadCache, DownloadError
 from ui_theme import STUDIO_CSS, STUDIO_HEADER, VIDEO_EMPTY_HTML, studio_theme
 from image_hosting import ImageHostingConfig, ImageHostingError, ImgBBImageHost
+from h3_ui import H3_CSS, build_h3_tab
 from image_generation import (
     DEFAULT_IMAGE_MODEL, IMAGE_SIZES, IMAGE_FORMATS,
     ImageGenerationError, build_image_payload, generate_images,
@@ -736,7 +737,7 @@ def build_app() -> gr.Blocks:
         recovery_timer = gr.Timer(RECOVERY_INTERVAL_SECONDS, active=False)
         gr.HTML(STUDIO_HEADER)
         with gr.Tabs(selected="video", elem_id="creation-tabs") as generation_tabs:
-            with gr.Tab("视频生成", id="video"):
+            with gr.Tab("Seedance 视频", id="video"):
                 with gr.Row(elem_classes=["workspace-row"]):
                     with gr.Column(scale=5, min_width=320, elem_classes=["studio-card", "composer-card"]):
                         gr.HTML('<div class="section-heading"><span class="eyebrow">01 / CREATE</span>'
@@ -817,6 +818,7 @@ def build_app() -> gr.Blocks:
                                         "成功后自动显示视频与下载入口。暂停查询不会取消服务端任务。",
                                         elem_classes=["field-hint"])
                             raw_response = gr.JSON(label="响应 JSON", value=[])
+            build_h3_tab(demo)
             with gr.Tab("图片生成", id="image"):
                 generated_items = gr.State([])
                 with gr.Row(elem_classes=["workspace-row"]):
@@ -941,5 +943,6 @@ def build_app() -> gr.Blocks:
 if __name__ == "__main__":
     build_app().queue(max_size=8).launch(
         server_name="127.0.0.1", server_port=7860, share=False,
-        theme=studio_theme(), css=STUDIO_CSS, footer_links=[],
+        theme=studio_theme(), css=STUDIO_CSS + H3_CSS, footer_links=[],
+        blocked_paths=[str(APP_DIR / ".env"), str(APP_DIR / ".local"), str(APP_DIR / ".git")],
     )

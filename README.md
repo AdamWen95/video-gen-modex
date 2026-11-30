@@ -1,5 +1,19 @@
 # Modex 图片与 Seedance 视频生成小网页
 
+## MiniMax-H3 内网接入（2026-10-21）
+
+页面新增独立「MiniMax-H3」标签，保留原「Seedance 视频」及「图片生成」。H3 通过 HTTPS 直连已授权的内网后端，不依赖 SSH 隧道或图床；不复用 Modex 密钥。现有 README 和 `.env.example` 中此前的 Seedance 模型/分组说明保持有效。
+
+H3 支持文生视频、图生视频、参考视频生视频、参考图＋参考视频。选择模式后上传本地素材，填写描述，点击「开始生成 H3 视频」。参考图/视频可在提示词中用 `<Picture 1>`、`<Video 1>` 指代。图片 PNG/JPEG/WebP、最多20 MiB；视频 MP4/H.264或H.265、2–15秒、最多100 MiB。超过5秒的参考视频必须选取2–5秒片段。默认480p为864×480，新增768p高清为1344×768；均24fps。768p已开放5秒和10秒（实际5.167/10.125秒），四种方式均已实测；480p保留5秒。按用户要求不开放15秒。耗时、显存及验证边界见 [高清与长时长验收](docs/h3-hd-acceptance.md)。保留生成音轨，但声音可能很轻。
+
+后端配置项为 `H3_BASE_URL`、`H3_API_KEY`、`H3_CA_BUNDLE`。已验收的高清时长由 `H3_PUBLIC_HD_DURATIONS=5,10` 控制；改配置后重启网页。密钥只写入已忽略的本机 `.env`，不要发送到浏览器或提交 Git。向后端管理员获取用于 TLS 校验的证书，保存到 `config/certs/h3-server.pem`，或通过 `H3_CA_BUNDLE` 指定文件。程序校验证书及后端地址。证书更新后替换本机文件并重启。
+
+任务记录保存在 `output/h3/jobs/`，视频经过大小和SHA256校验后保存到 `output/h3/videos/`，由本地网页提供预览/下载。刷新后恢复最近记录，可展开「找回 H3 任务」选择历史记录，或输入 `job_...` 找回已有服务端任务；不会重新生成。取消请求不是取消成功，页面继续等待服务端终态。临时查询错误暂停自动查询，可手动恢复；自动查询最长3小时，停止观察不等于服务端停止。
+
+创建前持久化请求和幂等键；上传失败不提交生成。提交超时保留「提交结果待确认」，新点击不会创建另一个任务。「确认提交结果」仅允许一次使用原键原请求的显式重放。结果未知时保留记录核对，不换键重投。只有当前本机未完成任务已结束，才接受下一次新生成；其他调用方仍可在服务器单卡队列排队。
+
+本项目仍是绑定 `127.0.0.1:7860` 的单用户本地工具。Seedance/图片提供商的真实付费调用不属于H3验收；详情见 `docs/h3-integration-acceptance.md`。
+
 使用 Python、Gradio、requests、Pillow 和 python-dotenv，在本地网页中通过 Modex 生成图片、提交视频生成任务，查看响应、任务状态和生成结果。
 
 - **图片生成**：通过 `/v1/images/generations` 生成一张或多张图片，预览、下载，并可选作视频首帧。
@@ -35,12 +49,12 @@ cp .env.example .env
 
 ## 2. 配置 `.env`
 
-编辑项目目录下的 `.env`，将 Modex 地址、密钥和视频模型占位值替换为实际配置：
+编辑项目目录下的 `.env`，将 Modex 地址和密钥占位值替换为实际配置，并确认视频模型是当前账号可用的名称：
 
 ```dotenv
 MODEX_BASE_URL=https://your-modex-api.example.com
 MODEX_API_KEY=replace-with-your-modex-api-key
-DEFAULT_MODEL=your-seedance-model
+DEFAULT_MODEL=dreamina-seedance-2-5-260628
 DEFAULT_IMAGE_MODEL=gpt-image-2.5-sunburst
 IMAGE_HOST_PROVIDER=none
 IMGBB_API_KEY=
@@ -50,12 +64,16 @@ IMGBB_API_KEY=
 | --- | --- |
 | `MODEX_BASE_URL` | Modex 服务根地址，例如 `https://your-modex-api.example.com`。不要包含 `/v1` 或图片、视频接口路径，程序会追加所需路径。图片与视频共用此地址，无需为图片另换接口地址。 |
 | `MODEX_API_KEY` | 你的 Modex API Key。图片和视频请求共用，通过 `Authorization: Bearer ...` 请求头发送。 |
-| `DEFAULT_MODEL` | 账号实际可用的 Seedance 模型标识，用作页面 `model` 的默认值，也可以在页面修改。参考视频功能需支持多模态输入的 Seedance 2.0 模型，例如文档中的 `doubao-seedance-2-0-260128`；实际以账号开放的模型为准。 |
+| `DEFAULT_MODEL` | 账号实际可用的 Seedance 模型标识，用作页面 `model` 的默认值，也可以在页面修改。示例为 `dreamina-seedance-2-5-260628`；参考视频功能还需确认该模型及令牌分组支持多模态输入，实际以账号开放的能力为准。 |
 | `DEFAULT_IMAGE_MODEL` | 图片模型默认值为 `gpt-image-2.5-sunburst`，可在图片生成页修改。该名称来自账号模型截图；API 文档的请求示例使用 `gpt-image-2`，实际可用模型以账号为准。 |
 | `IMAGE_HOST_PROVIDER` | `none`（默认）或 `imgbb`。选择 `imgbb` 后，在提交需要图片的视频任务时自动上传本地图片并传入返回的 URL。 |
 | `IMGBB_API_KEY` | ImgBB 单独提供的 API Key，仅启用 `imgbb` 时需要。不要填写 Modex 密钥，也不要复制其他项目的密钥。 |
 
-地址、Modex 密钥和视频模型名为占位值，请以 Modex 提供的实际信息为准。应用读取 `app.py` 同目录的 `.env`，已有的系统环境变量优先。修改 `.env` 后重新启动应用。已有配置文件无需重建；新增的图片模型和图床配置可按需补充。
+地址和 Modex 密钥为占位值，视频模型为示例，请以 Modex 提供的实际信息为准。应用读取 `app.py` 同目录的 `.env`，已有的系统环境变量优先。修改 `.env` 后重新启动应用。已有配置文件无需重建；新增的图片模型和图床配置可按需补充。
+
+切换视频模型只需更新 `DEFAULT_MODEL`，重启后刷新页面，在“模型与接口设置”中确认新模型；继续使用 Seedance 2.0 协议时，接口格式保持“Seedance 2.0（当前文档）”。程序原样发送模型名，无需修改 Python 代码，也不会自动替换成其他模型。
+
+项目没有独立的分组配置，也不在视频请求中发送 `group`。如果在 Modex 后台切换同一个 API 令牌的分组（例如从 `default` 切回视频分组），且密钥和服务地址不变，本地无需再改分组；如果为新分组创建了新令牌，则需自行更新 `.env` 中的 `MODEX_API_KEY`。图片和视频共用该密钥，更换令牌时也需确认其图片模型权限。
 
 ## 3. 启动
 
@@ -276,6 +294,10 @@ GET {MODEX_BASE_URL}/v1/video/generations/{task_id}
 
 同时核对了相邻的[文生视频](https://docs-api.apifox.cn/456703490e0)、[多图参考生成](https://docs-api.apifox.cn/456703635e0)和[官方格式参数生成](https://docs-api.apifox.cn/456704217e0)。后者支持将参数放入 `metadata`，与顶层同名时优先使用 `metadata`；本项目统一采用顶层写法。旁边的[官方透传创建任务](https://docs-api.apifox.cn/514794354e0)使用独立的 `/api/v3/contents/generations/tasks` 协议，本页面没有混用该路径与响应格式。
 
+**2026-10-08 复核**：上述兼容视频接口仍采用 JSON、顶层参数和 `content[].image_url.url`；首帧图片用 `first_frame`，多模态参考图片用 `reference_image`。另行读取的 [CreateAsset 上传素材](https://docs-api.apifox.cn/514860508e0)要求公网 URL，明确不接受 Base64 或代传文件，其示例为 `AssetType`、`URL`、`GroupId`、`Name`，未列出 `Moderation`。这是独立的 `/volc/?Action=CreateAsset&Version=2024-01-01` 素材库协议，本项目不直接调用它；不能将该路径或官方透传路径直接替换进 `/v1/videos` 的请求。
+
+分组能力须单独核对：[系列说明](https://docs-api.apifox.cn/8754523m0)将 `default` 的虚拟人像/真人接口限制明确标在 `doubao-seedance-2.0` 系列，并列出 `sd-svip` 的虚拟人像支持；文档未明确这条限制与 `dreamina-seedance-2-0-260128` 的映射关系。使用人像素材前需向服务方确认该模型和令牌分组的能力，程序不据此自动换组或替换模型。此次核对是文档与本地请求结构对照，不代表真实账号或上游通道已验证可用。
+
 ## 9. 本地验证
 
 安装依赖后，运行基于模拟响应的单元测试：
@@ -307,6 +329,8 @@ macOS / Linux 未激活虚拟环境时使用：
 | `404` | 检查服务根地址是否重复包含 `/v1`，确认所选接口格式受服务支持；查询已有任务时需选中创建时的格式。 |
 | `400` / `422` | 根据显示的响应检查模型名、清晰度或尺寸、比例、时长、seed，以及图片/视频直链和模型支持的输入格式。 |
 | `429` | 服务请求频率或额度受限，根据接口返回说明处理后再提交。 |
+| `preupload image_url ... API not found ... /api/v1/asset-groups` | 错误发生在服务端预上传图片、创建素材组时。本项目只发送视频请求及图片 URL，不调用该素材组路径；请服务方核对通道的素材库地址及接口版本，不能仅凭此错误认定图片 URL 格式有误。 |
+| `cloudwise CreateAsset failed: InvalidParameter.Moderation ... not supported for CN region` | 上游拒绝了 CN 区域不支持的参数。本项目未发送 `Moderation`；请服务方检查素材预上传适配层的参数及区域配置。这不是图片内容审核未通过的结论。上述预上传失败均不自动重试，是否创建任务或产生费用需核对服务端记录。 |
 | 上传图片后没有创建任务 | 本地图片仅在提交时上传。检查 `IMAGE_HOST_PROVIDER=imgbb` 和 `IMGBB_API_KEY`，保存后重启；图床未启用、上传失败或 URL 无效时不会提交视频，也可改用 `image_url`。 |
 | 图片模型不可用或参数被拒绝 | 默认 `gpt-image-2.5-sunburst` 来自账号截图，文档示例为 `gpt-image-2`；在图片生成页填写当前账号实际开放的模型，并按响应调整尺寸、数量或质量。 |
 | 图片已生成，但本地下载失败 | 页面保留源 URL，可尝试直接打开；不要为下载问题再次点击生成。URL 的有效期和访问限制由上游决定。 |

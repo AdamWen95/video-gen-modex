@@ -5,3 +5,5 @@ __pycache__/
 .gradio/
 .playwright-cli/
 output/
+.local/
+/config/certs/h3-server.pem
